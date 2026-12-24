@@ -5,25 +5,35 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: Failed original release queue run ID (all builds must have succeeded)
+        description: Failed original release queue run ID
         type: string
         required: true
       tools_sha:
-        description: GamePortal commit containing the repaired publishing tools
+        description: GamePortal commit containing the repaired release tools
         type: string
         required: true
+      rebuild_arm64:
+        description: Rebuild only failed Apple Silicon package on Intel Mac, preserving original source and version
+        type: boolean
+        default: false
 concurrency:
   group: gameportal-production-release
   queue: max
 permissions:
   contents: write
   actions: read
+env:
+  RECOVERY_RUN_ID: ${{ inputs.run_id }}
+  RECOVERY_BUILD_ARM64: ${{ inputs.rebuild_arm64 }}
 jobs:
-  recover:
+  reservation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      RECOVERY_RUN_ID: ${{ inputs.run_id }}
+    timeout-minutes: 10
+    outputs:
+      release_id: ${{ steps.reservation.outputs.release_id }}
+      version: ${{ steps.reservation.outputs.version }}
+      source_sha: ${{ steps.reservation.outputs.source_sha }}
+      rebuild_arm64: ${{ steps.reservation.outputs.rebuild_arm64 }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -39,7 +49,96 @@ jobs:
         run: node src/app/scripts/queued-release.cjs recover
         env:
           GH_TOKEN: ${{ github.token }}
-      - uses: actions/download-artifact@v4
+  rebuild_arm64:
+    needs: reservation
+    if: needs.reservation.outputs.rebuild_arm64 == 'true'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    env:
+      RELEASE_VERSION: ${{ needs.reservation.outputs.version }}
+      SOURCE_SHA: ${{ needs.reservation.outputs.source_sha }}
+      RELEASE_ARCH: arm64
+      RELEASE_SOURCE_ROOT: ${{ github.workspace }}/source
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kitsuginasaku/GamePortal
+          ref: ${{ inputs.tools_sha }}
+          path: tools
+          ssh-key: ${{ secrets.GAMEPORTAL_SOURCE_READ_KEY }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: kitsuginasaku/GamePortal
+          ref: ${{ needs.reservation.outputs.source_sha }}
+          path: source
+          ssh-key: ${{ secrets.GAMEPORTAL_SOURCE_READ_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          architecture: x64
+      - name: Apply original reserved version to original source
+        run: node tools/src/app/scripts/queued-release.cjs version
+      - name: Build Apple Silicon package on Intel Mac and verify Mach-O architecture
+        run: node tools/release-mac.cjs --build-only
+      - name: Record original source and collect ARM64 package
+        run: node tools/src/app/scripts/collect-release.cjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: recovered-package-darwin-arm64
+          path: source/release/queued-artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+  publish:
+    needs: [reservation, rebuild_arm64]
+    if: always() && needs.reservation.result == 'success' && (needs.rebuild_arm64.result == 'success' || needs.rebuild_arm64.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RELEASE_ID: ${{ needs.reservation.outputs.release_id }}
+      RELEASE_VERSION: ${{ needs.reservation.outputs.version }}
+      SOURCE_SHA: ${{ needs.reservation.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kitsuginasaku/GamePortal
+          ref: ${{ inputs.tools_sha }}
+          ssh-key: ${{ secrets.GAMEPORTAL_SOURCE_READ_KEY }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Download original Windows package
+        if: inputs.rebuild_arm64
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: kitsuginasaku/GamePortalArtifact
+          run-id: ${{ inputs.run_id }}
+          name: package-win32-x64
+          path: release/queued-artifacts
+      - name: Download original Intel Mac package
+        if: inputs.rebuild_arm64
+        uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          repository: kitsuginasaku/GamePortalArtifact
+          run-id: ${{ inputs.run_id }}
+          name: package-darwin-x64
+          path: release/queued-artifacts
+      - name: Download recovered ARM64 package
+        if: inputs.rebuild_arm64
+        uses: actions/download-artifact@v4
+        with:
+          name: recovered-package-darwin-arm64
+          path: release/queued-artifacts
+      - name: Download all original packages for publish-only recovery
+        if: ${{ !inputs.rebuild_arm64 }}
+        uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
           repository: kitsuginasaku/GamePortalArtifact
@@ -47,10 +146,7 @@ jobs:
           pattern: package-*
           merge-multiple: true
           path: release/queued-artifacts
-      - name: Verify original packages and finish publishing
+      - name: Verify all three packages and publish original reservation
         run: node src/app/scripts/queued-release.cjs publish release/queued-artifacts
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ steps.reservation.outputs.release_id }}
-          RELEASE_VERSION: ${{ steps.reservation.outputs.version }}
-          SOURCE_SHA: ${{ steps.reservation.outputs.source_sha }}

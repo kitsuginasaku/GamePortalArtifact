@@ -56,7 +56,7 @@ jobs:
           - os: windows-2022
             platform: win32
             arch: x64
-          - os: macos-15
+          - os: macos-15-intel
             platform: darwin
             arch: arm64
           - os: macos-15-intel
@@ -66,6 +66,7 @@ jobs:
     env:
       RELEASE_VERSION: ${{ needs.reserve.outputs.version }}
       SOURCE_SHA: ${{ inputs.source_sha }}
+      RELEASE_ARCH: ${{ matrix.arch }}
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@v4
@@ -77,7 +78,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          architecture: ${{ matrix.arch }}
+          architecture: x64
       - name: Apply reserved version in isolated checkout
         run: node src/app/scripts/queued-release.cjs version
       - name: Build and verify Windows package
@@ -88,7 +89,7 @@ jobs:
         if: runner.os == 'macOS'
         run: node release-mac.cjs --build-only
       - name: Test release and updater logic
-        run: node --test tests/release-queue.test.cjs tests/release-network.test.cjs tests/updater.test.cjs tests/verify-package.test.cjs
+        run: node --test tests/release-queue.test.cjs tests/release-network.test.cjs tests/release-target.test.cjs tests/updater.test.cjs tests/verify-package.test.cjs
       - name: Record source and collect only distributable files
         run: node src/app/scripts/collect-release.cjs
       - uses: actions/upload-artifact@v4
